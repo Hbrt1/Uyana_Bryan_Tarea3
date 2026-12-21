@@ -80,6 +80,32 @@ class PruebasSalud(unittest.TestCase):
             self.assertEqual(estado_http, 200)
             self.assertEqual(respuesta["estado"], "activo")
 
+    def test_limite_predeterminado_version_1(self):
+        with patch("app.main.APP_VERSION", "1.0"), patch.dict(os.environ):
+            os.environ.pop("LIMITE_PEDIDOS", None)
+            estado_http, respuesta = self.solicitar("/pedidos/limite")
+
+        self.assertEqual(estado_http, 200)
+        self.assertEqual(respuesta["limite_pedidos"], 10)
+
+    def test_limite_predeterminado_version_2(self):
+        with patch("app.main.APP_VERSION", "2.0"), patch.dict(os.environ):
+            os.environ.pop("LIMITE_PEDIDOS", None)
+            estado_http, respuesta = self.solicitar("/pedidos/limite")
+
+        self.assertEqual(estado_http, 200)
+        self.assertEqual(respuesta["limite_pedidos"], 20)
+
+    def test_variable_de_entorno_prioritaria(self):
+        with patch(
+            "app.main.APP_VERSION",
+            "2.0"
+        ), patch.dict(os.environ, {"LIMITE_PEDIDOS": "35"}):
+            estado_http, respuesta = self.solicitar("/pedidos/limite")
+
+        self.assertEqual(estado_http, 200)
+        self.assertEqual(respuesta["limite_pedidos"], 35)
+
 
 if __name__ == "__main__":
     unittest.main()

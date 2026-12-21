@@ -1,50 +1,104 @@
-# Tarea Semana 2
+# Tarea Semana 3
 
-## Modo de mantenimiento
+Aplicación HTTP didáctica para consultar el estado del portal de pedidos y su
+límite de pedidos. Está implementada con la biblioteca estándar de Python, sin
+dependencias externas.
 
-La aplicación lee la variable de entorno `MAINTENANCE_MODE`. Su valor determina la respuesta de `/salud`:
+## Requisitos
 
-| Valor | Respuesta HTTP | Campo `estado` |
+- Python 3.12 o posterior.
+- Para ejecutar la infraestructura y los flujos de CI: Azure Bicep.
+
+## Ejecutar la aplicación
+
+Desde la carpeta del proyecto, inicia el servidor:
+
+```powershell
+py -m app.main
+```
+
+El servidor escucha en el puerto `8080` de forma predeterminada. Se puede
+seleccionar otro puerto con `PORT`.
+
+## Rutas HTTP
+
+| Método | Ruta | Comportamiento |
+|---|---|---|
+| `GET` | `/` | Devuelve la información de la aplicación con estado `activo`. |
+| `GET` | `/salud` | Devuelve el estado de salud; puede responder `503` si el modo de mantenimiento está activado. |
+| `GET` | `/pedidos/limite` | Devuelve el límite de pedidos como JSON en `limite_pedidos`. |
+
+Las rutas no reconocidas responden `404`.
+
+### Versiones y límite de pedidos
+
+La variable `APP_VERSION` selecciona la versión de la aplicación. Si no se
+define, se utiliza la versión `1.0`.
+
+| `APP_VERSION` | Límite predeterminado |
+|---|---:|
+| `1.0` | 10 pedidos |
+| `2.0` | 20 pedidos |
+
+`LIMITE_PEDIDOS` permite establecer un límite personalizado y tiene prioridad
+sobre el valor predeterminado de la versión. Por ejemplo, en PowerShell:
+
+```powershell
+$env:APP_VERSION = "2.0"
+$env:LIMITE_PEDIDOS = "35"
+py -m app.main
+```
+
+Con esa configuración, `GET /pedidos/limite` devuelve:
+
+```json
+{"limite_pedidos": 35}
+```
+
+Para usar el límite predeterminado de la versión 2.0, define `APP_VERSION` como
+`2.0` y deja `LIMITE_PEDIDOS` sin definir.
+
+### Modo de mantenimiento
+
+`MAINTENANCE_MODE` solo afecta a `GET /salud`:
+
+| Valor | Respuesta de `/salud` | Campo `estado` |
 |---|---:|---|
-| `false` o variable no definida | 200 | `activo` |
+| Variable no definida o `false` | 200 | `activo` |
 | `true` | 503 | `mantenimiento` |
 
-El modo de mantenimiento solo cambia la ruta `/salud`. La ruta `/` continúa respondiendo HTTP 200 con estado `activo`.
+La ruta `/` continúa respondiendo `200` con estado `activo`, incluso durante el
+mantenimiento. Para mantener el modo desactivado, no definas la variable o
+configúrala como `false`. La comprobación de entrega de GitHub Actions también
+usa `MAINTENANCE_MODE: 'false'`.
 
-### Pruebas automatizadas
+### Evaluación del tiempo
 
-Desde la carpeta del proyecto, ejecuta el conjunto de pruebas:
+La función `estado_por_tiempo(milisegundos)` devuelve `saludable` para tiempos
+de hasta 500 ms inclusive y `revisar` para tiempos mayores. Rechaza valores
+negativos con `ValueError`.
 
-```text
-python -m unittest discover -s tests -v
+## Pruebas
+
+Ejecuta las pruebas desde la carpeta del proyecto:
+
+```powershell
+py -m unittest discover -s tests -v
 ```
 
-Se conservan las pruebas existentes de `estado_por_tiempo` y se prueban ambos resultados HTTP de `/salud`: activo con `false` o variable no definida, y mantenimiento con `true`. También se comprueba que `/` siga activo durante el mantenimiento.
+Las pruebas cubren la evaluación del tiempo, las respuestas HTTP de las rutas
+de salud y pedidos, los límites predeterminados de ambas versiones, la
+prioridad de `LIMITE_PEDIDOS` y el comportamiento durante el mantenimiento.
 
-## Flujo de GitHub Actions
+## Integración continua e infraestructura
 
-El workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
+El workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) compila y
+valida la infraestructura Bicep, ejecuta las pruebas de Python, empaqueta la
+aplicación validada y comprueba su disponibilidad. También construye y verifica
+una imagen Docker; la publicación en GHCR requiere que se cumplan las
+condiciones definidas en el workflow.
 
-1. Compila la aplicación y ejecuta las pruebas unitarias.
-2. Si las pruebas pasan, publica la aplicación comprobada como `aplicacion-validada`, junto con su checksum y el identificador del commit.
-3. Un job posterior descarga y ejecuta ese mismo artefacto, verifica su checksum y commit, y comprueba que `/salud` responda HTTP 200 con `estado: activo`. No vuelve a empaquetar la aplicación.
-4. La preparación de la entrega y la comprobación de la imagen dependen del resultado satisfactorio de esa comprobación.
-
-### Cambiar el modo para la comprobación de entrega
-
-Para probar ambos resultados en GitHub Actions, cambia el valor de `MAINTENANCE_MODE` en el bloque `env` del paso **Ejecutar y comprobar aplicacion del artefacto** en [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
-
-```yaml
-env:
-  APP_ENV: test
-  MAINTENANCE_MODE: 'false'
-```
-
-- Usa `'false'` para que `/salud` responda HTTP 200 con estado `activo` y la comprobación de entrega pase.
-- Cambia únicamente `'false'` por `'true'` para activar mantenimiento. Las pruebas unitarias anteriores siguen pasando; el artefacto responde HTTP 503 con estado `mantenimiento`, por lo que la comprobación de entrega falla y sus jobs dependientes no se ejecutan.
-
-Esta variable está configurada en el job que ejecuta el artefacto; no se cambia en el paso de pruebas unitarias.
-
-### ¿Por qué pueden pasar las pruebas unitarias y fallar la entrega?
-
-Las pruebas unitarias verifican que cada modo funcione como se espera: también consideran correcto que `/salud` devuelva HTTP 503 y `mantenimiento` cuando el modo está activado. La comprobación de entrega tiene otro objetivo: confirma que el artefacto está disponible para uso y exige HTTP 200 con estado `activo`. Por eso, con `MAINTENANCE_MODE: 'true'`, el comportamiento es correcto para la aplicación y las pruebas unitarias pasan, pero la comprobación de disponibilidad falla.
+Los parámetros de infraestructura para los entornos están en
+[`params/dev.bicepparam`](params/dev.bicepparam) y
+[`params/test.bicepparam`](params/test.bicepparam). La plantilla principal es
+[`main.bicep`](main.bicep).
