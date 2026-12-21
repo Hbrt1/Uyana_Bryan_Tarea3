@@ -270,9 +270,15 @@ jobs:
 
 
   comprobar_imagen:
-    name: Comprobar imagen Docker
+    name: Comprobar imagen Docker v${{ matrix.app_version }}
     needs: [validar_iac, comprobar_aplicacion_validada]
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app_version: ['1.0', '2.0']
+    env:
+      APP_VERSION: ${{ matrix.app_version }}
 
     steps:
       - name: Descargar repositorio
@@ -285,18 +291,23 @@ jobs:
         run: |
           docker build \
             --platform linux/amd64 \
+            --build-arg "APP_VERSION=$APP_VERSION" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            -t portal-pedidos:ci .
+            -t "portal-pedidos:$APP_VERSION" .
 
       - name: Ejecutar y comprobar contenedor
         shell: bash
+        env:
+          APP_ENV: test
+          MAINTENANCE_MODE: 'false'
         run: |
           docker run -d \
             --name portal-ci \
             -p 127.0.0.1:8080:8080 \
-            -e APP_ENV=test \
-            portal-pedidos:ci
+            -e "APP_ENV=$APP_ENV" \
+            -e "MAINTENANCE_MODE=$MAINTENANCE_MODE" \
+            "portal-pedidos:$APP_VERSION"
 
           for intento in {1..15}; do
             if curl -fsS --max-time 2 \
@@ -306,7 +317,11 @@ jobs:
             sleep 1
           done
 
-          VERSION=$(python3 -c "from app.main import APP_VERSION; print(APP_VERSION)")
+          case "$APP_VERSION" in
+            1.0) LIMITE_ESPERADO=10 ;;
+            2.0) LIMITE_ESPERADO=20 ;;
+            *) echo "Version no reconocida: $APP_VERSION"; exit 1 ;;
+          esac
 
           STATUS=$(curl -sS --max-time 5 \
             -o /tmp/respuesta.json \
@@ -317,36 +332,45 @@ jobs:
 
           cat /tmp/respuesta.json
 
-          jq -e --arg version "$VERSION" \
+          jq -e --arg version "$APP_VERSION" \
             '.aplicacion == "portal-pedidos"
             and .estado == "activo"
             and .entorno == "test"
             and .version == $version' \
             /tmp/respuesta.json
 
+          STATUS=$(curl -sS --max-time 5 \
+            -o /tmp/limite-pedidos.json \
+            -w '%{http_code}' \
+            http://127.0.0.1:8080/pedidos/limite)
+
+          test "$STATUS" = "200"
+          jq -e --argjson limite "$LIMITE_ESPERADO" \
+            '.limite_pedidos == $limite' \
+            /tmp/limite-pedidos.json
+
       - name: Exportar imagen comprobada
         shell: bash
         run: |
           mkdir -p build/docker
 
-          docker save portal-pedidos:ci \
-            | gzip -1 > build/docker/portal-pedidos.tar.gz
+          docker save "portal-pedidos:$APP_VERSION" \
+            | gzip -1 > "build/docker/portal-pedidos-$APP_VERSION.tar.gz"
 
-          docker image inspect portal-pedidos:ci \
+          docker image inspect "portal-pedidos:$APP_VERSION" \
             --format '{{.Id}}' > build/docker/image-id.txt
 
           git rev-parse HEAD > build/docker/commit.txt
 
-          python3 -c "from app.main import APP_VERSION; print(APP_VERSION)" \
-            > build/docker/version.txt
+          printf '%s\n' "$APP_VERSION" > build/docker/version.txt
 
           cd build/docker
-          sha256sum portal-pedidos.tar.gz > SHA256SUMS
+          sha256sum "portal-pedidos-$APP_VERSION.tar.gz" > SHA256SUMS
 
       - name: Conservar imagen comprobada
         uses: actions/upload-artifact@v7
         with:
-          name: imagen-docker-${{ github.run_attempt }}
+          name: imagen-docker-${{ matrix.app_version }}-${{ github.run_attempt }}
           path: build/docker/
           if-no-files-found: error
           retention-days: 1
@@ -379,27 +403,29 @@ jobs:
       packages: write
 
     steps:
-      - name: Descargar imagen comprobada
+      - name: Descargar imagen comprobada v1.0
         uses: actions/download-artifact@v8
         with:
-          name: imagen-docker-${{ github.run_attempt }}
-          path: salida/docker
+          name: imagen-docker-1.0-${{ github.run_attempt }}
+          path: salida/docker/1.0
 
-      - name: Verificar y recuperar imagen
+      - name: Descargar imagen comprobada v2.0
+        uses: actions/download-artifact@v8
+        with:
+          name: imagen-docker-2.0-${{ github.run_attempt }}
+          path: salida/docker/2.0
+
+      - name: Verificar integridad y trazabilidad de las imágenes
         shell: bash
         run: |
-          cd salida/docker
+          set -euo pipefail
 
-          test "$(cat commit.txt)" = "$GITHUB_SHA"
-
-          sha256sum -c SHA256SUMS
-
-          docker load -i portal-pedidos.tar.gz
-
-          IMAGE_ID=$(docker image inspect portal-pedidos:ci \
-            --format '{{.Id}}')
-
-          test "$IMAGE_ID" = "$(cat image-id.txt)"
+          for VERSION in 1.0 2.0; do
+            IMAGE_DIR="salida/docker/$VERSION"
+            test "$(cat "$IMAGE_DIR/commit.txt")" = "$GITHUB_SHA"
+            test "$(cat "$IMAGE_DIR/version.txt")" = "$VERSION"
+            (cd "$IMAGE_DIR" && sha256sum -c SHA256SUMS)
+          done
 
       - name: Autenticarse en GHCR
         shell: bash
@@ -414,9 +440,8 @@ jobs:
       - name: Etiquetar y publicar imagen
         shell: bash
         run: |
+          set -euo pipefail
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-
-          VERSION=$(cat salida/docker/version.txt)
 
           CHANNEL="stable"
 
@@ -424,39 +449,47 @@ jobs:
             CHANNEL="candidate"
           fi
 
-          TAG="${CHANNEL}-${VERSION}-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-
-          REF="${IMAGE}:${TAG}"
-
-          docker tag portal-pedidos:ci "$REF"
-
-          docker push "$REF" | tee "$RUNNER_TEMP/push.log"
-
-          DIGEST=$(sed -nE \
-            's/.*digest: (sha256:[a-f0-9]{64}).*/\1/p' \
-            "$RUNNER_TEMP/push.log" | tail -1)
-
-          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
-
           mkdir -p salida/referencia
 
-          printf '%s\n' "$REF" > salida/referencia/tag.txt
-          printf '%s\n' "${IMAGE}@${DIGEST}" > salida/referencia/digest.txt
+          for VERSION in 1.0 2.0; do
+            IMAGE_DIR="salida/docker/$VERSION"
+            ARCHIVE="portal-pedidos-$VERSION.tar.gz"
 
-          cp salida/docker/commit.txt salida/referencia/
-          cp salida/docker/image-id.txt salida/referencia/
-          cp salida/docker/version.txt salida/referencia/
+            docker load -i "$IMAGE_DIR/$ARCHIVE"
 
-          echo "Imagen publicada: $REF"
-          echo "Referencia exacta: ${IMAGE}@${DIGEST}"
+            IMAGE_ID=$(docker image inspect "portal-pedidos:$VERSION" \
+              --format '{{.Id}}')
+            test "$IMAGE_ID" = "$(cat "$IMAGE_DIR/image-id.txt")"
 
-          {
-            echo "### Imagen publicada"
-            echo "- Version: $VERSION"
-            echo "- Canal: $CHANNEL"
-            echo "- Etiqueta: $REF"
-            echo "- Digest: ${IMAGE}@${DIGEST}"
-          } >> "$GITHUB_STEP_SUMMARY"
+            TAG="${CHANNEL}-${VERSION}-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            REF="${IMAGE}:${TAG}"
+
+            docker tag "portal-pedidos:$VERSION" "$REF"
+            docker push "$REF" | tee "$RUNNER_TEMP/push-$VERSION.log"
+
+            DIGEST=$(sed -nE \
+              's/.*digest: (sha256:[a-f0-9]{64}).*/\1/p' \
+              "$RUNNER_TEMP/push-$VERSION.log" | tail -1)
+            [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+            REFERENCE_DIR="salida/referencia/$VERSION"
+            mkdir -p "$REFERENCE_DIR"
+            printf '%s\n' "$REF" > "$REFERENCE_DIR/tag.txt"
+            printf '%s\n' "${IMAGE}@${DIGEST}" > "$REFERENCE_DIR/digest.txt"
+            cp "$IMAGE_DIR/commit.txt" "$REFERENCE_DIR/"
+            cp "$IMAGE_DIR/image-id.txt" "$REFERENCE_DIR/"
+            cp "$IMAGE_DIR/version.txt" "$REFERENCE_DIR/"
+
+            echo "Imagen publicada: $REF"
+            echo "Referencia exacta: ${IMAGE}@${DIGEST}"
+
+            {
+              echo "### Imagen publicada: v$VERSION"
+              echo "- Canal: $CHANNEL"
+              echo "- Etiqueta: $REF"
+              echo "- Digest: ${IMAGE}@${DIGEST}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: Conservar referencia publicada
         uses: actions/upload-artifact@v7

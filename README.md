@@ -94,9 +94,19 @@ prioridad de `LIMITE_PEDIDOS` y el comportamiento durante el mantenimiento.
 
 El workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) compila y
 valida la infraestructura Bicep, ejecuta las pruebas de Python, empaqueta la
-aplicación validada y comprueba su disponibilidad. También construye y verifica
-una imagen Docker; la publicación en GHCR requiere que se cumplan las
-condiciones definidas en el workflow.
+aplicación validada y comprueba su disponibilidad. Construye las imágenes
+Docker de las versiones `1.0` y `2.0`; ambas deben superar la comprobación de
+`/salud` y de `/pedidos/limite` con sus límites esperados antes de publicarse.
+El Dockerfile fija cada versión mediante el argumento de compilación
+`APP_VERSION`.
+
+En las ejecuciones habilitadas para publicar, el workflow descarga los mismos
+artefactos de imagen que se probaron, valida su checksum, commit e ID de imagen,
+y los publica en GitHub Container Registry (GHCR). La publicación automática
+se realiza en `main`; también puede solicitarse manualmente según las
+condiciones del workflow. El resumen de la ejecución y el artefacto
+`referencia-imagen` conservan, para cada versión, la etiqueta y su referencia
+inmutable `ghcr.io/OWNER/REPOSITORY@sha256:...`.
 
 Los parámetros de infraestructura para los entornos están en
 [`params/dev.bicepparam`](params/dev.bicepparam) y
