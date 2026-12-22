@@ -498,3 +498,149 @@ jobs:
           path: salida/referencia/
           if-no-files-found: error
           retention-days: 7
+
+  probar_recuperacion:
+    name: Probar escenarios dev, test y recuperación
+    needs: [publicar_imagen]
+    if: needs.publicar_imagen.result == 'success'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Descargar referencias publicadas
+        uses: actions/download-artifact@v8
+        with:
+          name: referencia-imagen-${{ github.run_attempt }}
+          path: salida/referencia
+
+      - name: Iniciar sesión en GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" |
+            docker login ghcr.io \
+              -u "$GITHUB_ACTOR" \
+              --password-stdin
+
+      - name: Probar escenarios y recuperar solo test
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IMAGE_V1=$(cat salida/referencia/1.0/digest.txt)
+          IMAGE_V2=$(cat salida/referencia/2.0/digest.txt)
+
+          [[ "$IMAGE_V1" =~ ^ghcr\.io/.+@sha256:[a-f0-9]{64}$ ]]
+          [[ "$IMAGE_V2" =~ ^ghcr\.io/.+@sha256:[a-f0-9]{64}$ ]]
+
+          docker pull "$IMAGE_V1"
+          docker pull "$IMAGE_V2"
+
+          cleanup() {
+            docker rm -f pedidos-dev pedidos-test >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          wait_http() {
+            for intento in {1..30}; do
+              if curl -fsS --max-time 2 "$1" >/dev/null; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo "La ruta no respondió: $1" >&2
+            return 1
+          }
+
+          docker run -d --name pedidos-dev \
+            -p 127.0.0.1:8081:8080 \
+            -e APP_ENV=dev \
+            -e LIMITE_PEDIDOS=5 \
+            -e MAINTENANCE_MODE=false \
+            "$IMAGE_V2"
+
+          docker run -d --name pedidos-test \
+            -p 127.0.0.1:8082:8080 \
+            -e APP_ENV=test \
+            -e MAINTENANCE_MODE=false \
+            "$IMAGE_V2"
+
+          wait_http http://127.0.0.1:8081/salud
+          wait_http http://127.0.0.1:8082/salud
+
+          STATUS=$(curl -sS --max-time 5 \
+            -o /tmp/dev-salud.json \
+            -w '%{http_code}' \
+            http://127.0.0.1:8081/salud)
+          test "$STATUS" = "200"
+          jq -e '.version == "2.0" and .entorno == "dev" and .estado == "activo"' \
+            /tmp/dev-salud.json
+
+          STATUS=$(curl -sS --max-time 5 \
+            -o /tmp/dev-limite.json \
+            -w '%{http_code}' \
+            http://127.0.0.1:8081/pedidos/limite)
+          test "$STATUS" = "200"
+          jq -e '.limite_pedidos == 5' /tmp/dev-limite.json
+
+          STATUS=$(curl -sS --max-time 5 \
+            -o /tmp/test-salud-inicial.json \
+            -w '%{http_code}' \
+            http://127.0.0.1:8082/salud)
+          test "$STATUS" = "200"
+          jq -e '.version == "2.0" and .entorno == "test" and .estado == "activo"' \
+            /tmp/test-salud-inicial.json
+
+          STATUS=$(curl -sS --max-time 5 \
+            -o /tmp/test-limite-inicial.json \
+            -w '%{http_code}' \
+            http://127.0.0.1:8082/pedidos/limite)
+          test "$STATUS" = "200"
+          jq -e '.limite_pedidos == 20' /tmp/test-limite-inicial.json
+
+          DEV_ID=$(docker inspect --format '{{.Id}}' pedidos-dev)
+
+          docker rm -f pedidos-test
+          docker run -d --name pedidos-test \
+            -p 127.0.0.1:8082:8080 \
+            -e APP_ENV=test \
+            -e MAINTENANCE_MODE=false \
+            "$IMAGE_V1"
+
+          wait_http http://127.0.0.1:8082/salud
+
+          STATUS=$(curl -sS --max-time 5 \
+            -o /tmp/test-salud-recuperado.json \
+            -w '%{http_code}' \
+            http://127.0.0.1:8082/salud)
+          test "$STATUS" = "200"
+          jq -e '.version == "1.0" and .entorno == "test" and .estado == "activo"' \
+            /tmp/test-salud-recuperado.json
+
+          STATUS=$(curl -sS --max-time 5 \
+            -o /tmp/test-limite-recuperado.json \
+            -w '%{http_code}' \
+            http://127.0.0.1:8082/pedidos/limite)
+          test "$STATUS" = "200"
+          jq -e '.limite_pedidos == 10' /tmp/test-limite-recuperado.json
+
+          test "$(docker inspect --format '{{.Id}}' pedidos-dev)" = "$DEV_ID"
+
+          STATUS=$(curl -sS --max-time 5 \
+            -o /tmp/dev-salud-recuperado.json \
+            -w '%{http_code}' \
+            http://127.0.0.1:8081/salud)
+          test "$STATUS" = "200"
+          jq -e '.version == "2.0" and .entorno == "dev" and .estado == "activo"' \
+            /tmp/dev-salud-recuperado.json
+
+          STATUS=$(curl -sS --max-time 5 \
+            -o /tmp/dev-limite-recuperado.json \
+            -w '%{http_code}' \
+            http://127.0.0.1:8081/pedidos/limite)
+          test "$STATUS" = "200"
+          jq -e '.limite_pedidos == 5' /tmp/dev-limite-recuperado.json

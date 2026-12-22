@@ -108,6 +108,20 @@ condiciones del workflow. El resumen de la ejecución y el artefacto
 `referencia-imagen` conservan, para cada versión, la etiqueta y su referencia
 inmutable `ghcr.io/OWNER/REPOSITORY@sha256:...`.
 
+Después de una publicación correcta, el job `Probar escenarios dev, test y
+recuperación` ejecuta simultáneamente la imagen v2.0 para `dev` (límite
+configurado de 5) y `test` (límite predeterminado de 20), y verifica las
+respuestas HTTP de salud y límite. Luego reemplaza solo el contenedor `test`
+por la imagen v1.0 publicada, comprueba su límite predeterminado de 10 y
+verifica que `dev` siga intacto. La recuperación utiliza los digests publicados;
+no reconstruye imágenes.
+
+Para ejecutarlo manualmente, abre **Actions → Integracion continua Comercial
+Andina → Run workflow**, selecciona la rama `main` y activa **Publicar imagen
+en GHCR**. El job de escenarios se ejecuta únicamente cuando la publicación
+termina correctamente. También se ejecuta tras una publicación automática en
+`main`.
+
 Los parámetros de infraestructura para los entornos están en
 [`params/dev.bicepparam`](params/dev.bicepparam) y
 [`params/test.bicepparam`](params/test.bicepparam). La plantilla principal es
